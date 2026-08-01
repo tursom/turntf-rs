@@ -255,6 +255,9 @@ async fn send_targeted_packet(client: &Client, target: UserRef) -> Result<(), Er
 - 收到持久化消息时，Rust SDK 会先执行 `save_message -> save_cursor`，只有两步都成功后才会在 `ack_messages=true` 时发送 `AckMessage`。
 - `PacketPushed` 不参与消息游标、不会补发、也不会自动 ACK。
 - 自动重连会重新发送登录帧，并把 `cursor_store.load_seen_messages()` 返回的游标放进 `seen_messages`。
+- 初连和重连都由 SDK 内部固定发送 `client-v1alpha5`，不提供协议版本配置项。
+- 只有服务端成功响应确认相同版本后，SDK 才会设置连接/session 状态并发出 `ClientEvent::Login`。
+- `unsupported_protocol_version` 保留为 `ServerError`；成功响应版本为空或不匹配时返回 `ProtocolError`。两者都停止重连。
 - `session_ref` 是一次登录会话的标识；重连或重登录后可能变化，不能把旧值当成长期稳定 ID。
 - `realtime_stream=true` 会改走 `/ws/realtime`，此时服务端只允许瞬时消息和少量查询 RPC，不适合作为通用管理通道。
 

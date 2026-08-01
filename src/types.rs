@@ -707,7 +707,7 @@ pub struct DeleteUserResult {
 pub struct LoginInfo {
     /// 登录用户的信息
     pub user: User,
-    /// 服务器协议版本
+    /// 服务端确认的固定协议版本
     pub protocol_version: String,
     /// 当前会话引用
     pub session_ref: SessionRef,

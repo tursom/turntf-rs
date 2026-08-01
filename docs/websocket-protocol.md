@@ -7,6 +7,7 @@
 - **协议**：WebSocket（RFC 6455）
 - **帧类型**：Binary Frame
 - **编码**：Protobuf（Protocol Buffers 3）
+- **客户端协议版本**：`client-v1alpha5`
 - **端口**：与服务端 HTTP 端口相同（通过 HTTP 升级到 WebSocket）
 - **路径**：
   - 默认：`/ws/client`
@@ -117,10 +118,11 @@ Client                              Server
   |                                   |
   |--- ClientEnvelope(Login) ---->    |
   |<-- ServerEnvelope(Error) --------  |
-  |     code="unauthorized"           |
+  |     code="unauthorized" 或        |
+  |     "unsupported_protocol_version"|
 ```
 
-登录失败时 SDK 会设置 `stop_reconnect=true`，不会自动重连。
+这两类登录错误都保留为 `ServerError`；SDK 会设置 `stop_reconnect=true`，不会自动重连。
 
 ### 连接中断序列
 
@@ -150,6 +152,7 @@ message LoginRequest {
   string password = 3;                    // bcrypt 编码后的密码
   repeated MessageCursor seen_messages = 4; // 已确认游标列表
   bool transient_only = 5;               // 仅瞬时消息模式
+  string protocol_version = 6;           // 固定为 client-v1alpha5
 }
 ```
 
@@ -158,6 +161,10 @@ message LoginRequest {
 - `password` 字段在 Rust SDK 中由 `PasswordInput.wire_value()` 提供，始终是 bcrypt 编码后的值
 - `seen_messages` 为空列表时服务端不做去重过滤
 - `transient_only=true` 时服务端不会补发持久化消息
+- `protocol_version` 没有配置项；初连和每次重连都必须声明 `client-v1alpha5`
+
+`client-v1alpha5` 是新的 wire epoch。历史上已被复用的 oneof tag 无法再补做
+`reserved`，因此旧客户端不能只凭 protobuf 可解析就继续通信。
 
 ### LoginResponse（服务端首帧回复）
 
@@ -170,6 +177,9 @@ message LoginResponse {
 ```
 
 `session_ref` 是本次登录会话的标识，包含 `serving_node_id` 和 `session_id`。重连/重登录后可能变化。
+
+SDK 在映射用户、设置 writer/connected/session 和发出 `ClientEvent::Login` 前，先校验
+响应版本必须为 `client-v1alpha5`。空值或其他版本返回 `ProtocolError`，关闭连接并停止重连。
 
 ### SendMessageRequest（发送消息/瞬时包）
 
@@ -276,7 +286,8 @@ message Error {
 - `request_id != 0`：对应某个 RPC 请求的错误，会 resolve 对应的 pending RPC
 - `request_id == 0`：连接级别的错误，会导致当前连接终止
 
-区分：`code == "unauthorized"` 时 SDK 会设置 `stop_reconnect=true`。
+区分：登录阶段的 `unauthorized` 和 `unsupported_protocol_version` 会设置
+`stop_reconnect=true`。成功响应版本为空或不匹配则返回终止性的 `ProtocolError`。
 
 ### Ping / Pong
 

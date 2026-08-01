@@ -192,6 +192,9 @@ cargo doc --no-deps
 - 服务器错误到 `ServerError.code` 的映射
 - 本地参数校验是否仍在“发请求前”完成
 
+修改客户端协议时还需覆盖初连/重连的 `client-v1alpha5` 声明、成功响应版本校验，
+以及 `unsupported_protocol_version` 和版本不匹配均停止重连。
+
 ## 6. 关于“构建脚本”的说明
 
 如果你在别的语言 SDK 里习惯了 `Makefile`、Gradle task 或 npm script，需要注意 Rust SDK 当前没有独立的仓库脚本层：

@@ -207,10 +207,12 @@ SDK 会基于 `base_url` 自动推导 WebSocket 地址：
 
 - `Config.reconnect == false`
 - 显式调用 `close()`
-- 登录阶段返回 `unauthorized`
+- 登录阶段返回 `unauthorized` 或 `unsupported_protocol_version`
+- 登录成功响应版本为空或不是 `client-v1alpha5`
 - 状态机已进入终态错误
 
-其中 `unauthorized` 很关键：SDK 会把它视为凭据问题，而不是临时网络抖动。
+协议版本由 SDK 内部固定为 `client-v1alpha5`，没有配置项。初连和重连都发送该值；
+只有服务端确认相同版本后，SDK 才发布连接状态、session 和登录事件。
 
 ## 6. `session_ref` 与定向瞬时包
 
@@ -384,7 +386,7 @@ Rust SDK 统一使用 `turntf::Error`，其变体如下：
 | `Closed` | 客户端已关闭 | `close()` 之后再次调用 |
 | `NotConnected` | 当前没有活跃 writer | 尚未连上或连接已被清理 |
 | `Disconnected` | WebSocket 已断开 | 读循环退出、pending RPC 被整体失败 |
-| `Server` | 服务端返回业务错误 | `unauthorized`、`forbidden`、`not_found` |
+| `Server` | 服务端返回业务错误 | `unauthorized`、`unsupported_protocol_version`、`forbidden` |
 | `Protocol` | 协议内容不符合预期 | 缺字段、非法 frame、无效 JSON / protobuf |
 | `Connection` | 建连、读写、HTTP 请求或超时错误 | `dial`、`write`、`request timeout` |
 | `Store` | 本地游标存储失败 | `save_message`、`save_cursor`、`load_seen_messages` |
@@ -393,7 +395,7 @@ Rust SDK 统一使用 `turntf::Error`，其变体如下：
 
 - 需要提示用户修正输入时，优先看 `Validation`
 - 需要区分服务端鉴权失败时，看 `ServerError.code == "unauthorized"`
-- 需要判断是否还能继续自动重连时，重点看 `Closed` 和 `Server(unauthorized)`
+- 需要判断是否还能继续自动重连时，重点看终止性登录错误与 `Closed`
 - `Store` 代表本地可靠性边界被破坏，通常比单次网络失败更值得告警
 
 ## 10. 共享语义注意点

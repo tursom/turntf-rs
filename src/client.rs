@@ -39,12 +39,14 @@ use crate::types::{
     UpsertUserMetadataRequest, User, UserMetadata, UserMetadataScanResult, UserRef,
 };
 use crate::validation::{
-    normalize_login_name, normalize_optional_filter, validate_delivery_mode, validate_login_name,
-    resolve_upsert_user_metadata_value, validate_optional_user_metadata_key_fragment,
+    normalize_login_name, normalize_optional_filter, resolve_upsert_user_metadata_value,
+    validate_delivery_mode, validate_login_name, validate_optional_user_metadata_key_fragment,
     validate_optional_user_ref, validate_positive_i64, validate_session_ref,
     validate_upsert_user_metadata_request, validate_user_metadata_key,
     validate_user_metadata_scan_limit, validate_user_ref,
 };
+
+const CLIENT_PROTOCOL_VERSION: &str = "client-v1alpha5";
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type WsWriter = SplitSink<WsStream, WsMessage>;
@@ -634,6 +636,7 @@ impl Client {
         }
 
         self.inner.fail_all_pending(Error::from(ClosedError)).await;
+        *self.inner.login_info.write().await = None;
         self.inner.take_writer().await;
 
         let handle = self.inner.run_task.lock().await.take();
@@ -1676,11 +1679,13 @@ impl Inner {
                 password: self.cfg.credentials.password.wire_value()?.to_owned(),
                 seen_messages: seen_messages.iter().map(cursor_to_proto).collect(),
                 transient_only: self.cfg.transient_only,
+                protocol_version: CLIENT_PROTOCOL_VERSION.to_owned(),
             })),
         };
         write_proto(&mut stream, login).await?;
-        let login_info =
-            self.expect_login(&read_proto(&mut stream, self.is_closed().await).await?)?;
+        let login_info = self
+            .expect_login(&read_proto(&mut stream, self.is_closed().await).await?)
+            .await?;
 
         let session_id = self.connection_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (writer, reader) = stream.split();
@@ -1704,6 +1709,7 @@ impl Inner {
         let _ = ping_task.await;
 
         self.set_connected(false).await;
+        *self.login_info.write().await = None;
         self.clear_writer(session_id).await;
         if !self.is_closed().await {
             self.fail_all_pending(Error::from(DisconnectedError)).await;
@@ -1969,16 +1975,24 @@ impl Inner {
         Ok(())
     }
 
-    fn expect_login(&self, env: &proto::ServerEnvelope) -> Result<LoginInfo> {
+    async fn expect_login(&self, env: &proto::ServerEnvelope) -> Result<LoginInfo> {
         match env.body.as_ref() {
             Some(proto::server_envelope::Body::LoginResponse(response)) => {
+                if response.protocol_version != CLIENT_PROTOCOL_VERSION {
+                    self.state.lock().await.stop_reconnect = true;
+                    return Err(Error::protocol(format!(
+                        "unsupported login response protocol version: got={:?} want={:?}",
+                        response.protocol_version, CLIENT_PROTOCOL_VERSION
+                    )));
+                }
                 login_info_from_proto(response)
             }
             Some(proto::server_envelope::Body::Error(error)) => {
-                if error.code == "unauthorized" {
-                    if let Ok(mut state) = self.state.try_lock() {
-                        state.stop_reconnect = true;
-                    }
+                if matches!(
+                    error.code.as_str(),
+                    "unauthorized" | "unsupported_protocol_version"
+                ) {
+                    self.state.lock().await.stop_reconnect = true;
                 }
                 Err(
                     ServerError::new(error.code.clone(), error.message.clone(), error.request_id)
@@ -2076,7 +2090,11 @@ impl Inner {
             return false;
         }
         !matches!(error, Error::Closed(_))
-            && !matches!(error, Error::Server(err) if err.unauthorized())
+            && !matches!(
+                error,
+                Error::Server(err)
+                    if err.unauthorized() || err.code == "unsupported_protocol_version"
+            )
     }
 
     async fn set_connected(&self, connected: bool) {

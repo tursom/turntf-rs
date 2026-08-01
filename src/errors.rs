@@ -69,12 +69,13 @@ pub struct DisconnectedError;
 ///
 /// # 错误码示例
 /// - `"unauthorized"` - 认证失败
+/// - `"unsupported_protocol_version"` - 客户端协议版本不受支持
 /// - `"not_found"` - 资源不存在
 /// - `"bad_request"` - 请求参数有误
 /// - `"internal_error"` - 服务器内部错误
 #[derive(Clone, Debug, PartialEq, Eq, ThisError)]
 pub struct ServerError {
-    /// 服务器定义的错误码，如 `"unauthorized"`、`"not_found"` 等
+    /// 服务器定义的错误码，如 `"unauthorized"`、`"unsupported_protocol_version"` 等
     pub code: String,
     /// 服务器返回的错误描述消息
     pub server_message: String,

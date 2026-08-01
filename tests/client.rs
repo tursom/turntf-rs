@@ -49,6 +49,8 @@ struct LoginRequestProto {
     seen_messages: Vec<MessageCursorProto>,
     #[prost(bool, tag = "5")]
     transient_only: bool,
+    #[prost(string, tag = "6")]
+    protocol_version: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -675,6 +677,7 @@ async fn client_login_message_ack_send_packet_create_user_and_ping() {
         assert_ne!(login.password, "alice-password");
         assert!(verify("alice-password", &login.password).unwrap());
         assert!(login.seen_messages.is_empty());
+        assert_eq!(login.protocol_version, "client-v1alpha5");
 
         send_server_envelope(
             &mut ws,
@@ -693,7 +696,7 @@ async fn client_login_message_ack_send_packet_create_user_and_ping() {
                             origin_node_id: 4096,
                             login_name: "alice.login".into(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("session-main")),
                     },
                 )),
@@ -955,7 +958,7 @@ async fn client_resolves_sessions_and_targets_transient_delivery() {
                             origin_node_id: 4096,
                             login_name: String::new(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("login-session")),
                     },
                 )),
@@ -1149,7 +1152,7 @@ async fn client_logs_in_with_login_name_selector_and_clears_login_name() {
                             origin_node_id: 4096,
                             login_name: "alice.login".into(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("login-name-session")),
                     },
                 )),
@@ -1263,7 +1266,7 @@ async fn client_lists_communicable_users_with_filters() {
                             origin_node_id: 4096,
                             login_name: "alice.login".into(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("list-users-session")),
                     },
                 )),
@@ -1427,7 +1430,7 @@ async fn client_user_metadata_crud_and_scan() {
                             origin_node_id: 4096,
                             login_name: String::new(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("metadata-session")),
                     },
                 )),
@@ -1689,6 +1692,144 @@ async fn client_list_users_validates_uid_before_rpc() {
 }
 
 #[tokio::test]
+async fn client_unsupported_protocol_server_error_is_terminal_before_login() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let paths = Arc::new(StdMutex::new(Vec::new()));
+    let (retried_tx, retried_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener, paths).await;
+        let login = read_client_envelope(&mut ws).await;
+        let client_envelope_proto::Body::Login(login) = login.body.unwrap() else {
+            panic!("expected login request");
+        };
+        assert_eq!(login.protocol_version, "client-v1alpha5");
+        send_server_envelope(
+            &mut ws,
+            ServerEnvelopeProto {
+                body: Some(server_envelope_proto::Body::Error(ErrorProto {
+                    code: "unsupported_protocol_version".into(),
+                    message: "unsupported client protocol version".into(),
+                    request_id: 0,
+                })),
+            },
+        )
+        .await;
+        let retried = timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_ok();
+        retried_tx.send(retried).ok();
+    });
+
+    let mut config = Config::new(
+        format!("http://{address}"),
+        turntf::Credentials {
+            node_id: 4096,
+            user_id: 1025,
+            password: plain_password("alice-password").unwrap(),
+        },
+    );
+    config.initial_reconnect_delay = Duration::from_millis(10);
+    config.max_reconnect_delay = Duration::from_millis(20);
+    config.ping_interval = Duration::from_secs(3600);
+    let client = Client::new(config).unwrap();
+    let mut events = client.subscribe().await;
+
+    let error = client.connect().await.unwrap_err();
+    assert!(matches!(
+        error,
+        turntf::Error::Server(ref server)
+            if server.code == "unsupported_protocol_version" && server.request_id == 0
+    ));
+    assert!(client.session_ref().await.is_none());
+    assert!(timeout(Duration::from_millis(50), events.next())
+        .await
+        .is_err());
+    assert!(!retried_rx.await.unwrap());
+
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn client_login_response_version_mismatch_is_terminal_before_login() {
+    for protocol_version in ["", "client-v1alpha4"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let paths = Arc::new(StdMutex::new(Vec::new()));
+        let (retried_tx, retried_rx) = oneshot::channel();
+        let protocol_version = protocol_version.to_owned();
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_ws(&listener, paths).await;
+            let login = read_client_envelope(&mut ws).await;
+            let client_envelope_proto::Body::Login(login) = login.body.unwrap() else {
+                panic!("expected login request");
+            };
+            assert_eq!(login.protocol_version, "client-v1alpha5");
+            send_server_envelope(
+                &mut ws,
+                ServerEnvelopeProto {
+                    body: Some(server_envelope_proto::Body::LoginResponse(
+                        LoginResponseProto {
+                            user: Some(UserProto {
+                                node_id: 4096,
+                                user_id: 1025,
+                                username: "alice".into(),
+                                role: "user".into(),
+                                profile_json: Vec::new(),
+                                system_reserved: false,
+                                created_at: String::new(),
+                                updated_at: String::new(),
+                                origin_node_id: 4096,
+                                login_name: String::new(),
+                            }),
+                            protocol_version,
+                            session_ref: Some(session_ref("old-server")),
+                        },
+                    )),
+                },
+            )
+            .await;
+            let retried = timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_ok();
+            retried_tx.send(retried).ok();
+        });
+
+        let mut config = Config::new(
+            format!("http://{address}"),
+            turntf::Credentials {
+                node_id: 4096,
+                user_id: 1025,
+                password: plain_password("alice-password").unwrap(),
+            },
+        );
+        config.initial_reconnect_delay = Duration::from_millis(10);
+        config.max_reconnect_delay = Duration::from_millis(20);
+        config.ping_interval = Duration::from_secs(3600);
+        let client = Client::new(config).unwrap();
+        let mut events = client.subscribe().await;
+
+        let error = client.connect().await.unwrap_err();
+        assert!(matches!(
+            error,
+            turntf::Error::Protocol(ref protocol)
+                if protocol.protocol_message.contains("protocol version")
+        ));
+        assert!(client.session_ref().await.is_none());
+        assert!(timeout(Duration::from_millis(50), events.next())
+            .await
+            .is_err());
+        assert!(!retried_rx.await.unwrap());
+
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn client_reconnects_with_seen_messages_and_realtime_path() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1704,6 +1845,7 @@ async fn client_reconnects_with_seen_messages_and_realtime_path() {
         };
         assert!(login.transient_only);
         assert!(login.seen_messages.is_empty());
+        assert_eq!(login.protocol_version, "client-v1alpha5");
         send_server_envelope(
             &mut first,
             ServerEnvelopeProto {
@@ -1721,7 +1863,7 @@ async fn client_reconnects_with_seen_messages_and_realtime_path() {
                             origin_node_id: 4096,
                             login_name: String::new(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("reconnect-first")),
                     },
                 )),
@@ -1747,6 +1889,7 @@ async fn client_reconnects_with_seen_messages_and_realtime_path() {
         let client_envelope_proto::Body::Login(login) = login.body.unwrap() else {
             panic!("expected second login");
         };
+        assert_eq!(login.protocol_version, "client-v1alpha5");
         seen_tx
             .send(
                 login
@@ -1773,7 +1916,7 @@ async fn client_reconnects_with_seen_messages_and_realtime_path() {
                             origin_node_id: 4096,
                             login_name: String::new(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("reconnect-second")),
                     },
                 )),
@@ -1847,7 +1990,7 @@ async fn client_does_not_ack_on_persist_failure_and_emits_error() {
                             origin_node_id: 4096,
                             login_name: String::new(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("persist-failure")),
                     },
                 )),
@@ -1928,7 +2071,7 @@ async fn client_subscription_reports_lagged_and_closes() {
                             origin_node_id: 4096,
                             login_name: String::new(),
                         }),
-                        protocol_version: "client-v1alpha1".into(),
+                        protocol_version: "client-v1alpha5".into(),
                         session_ref: Some(session_ref("lagged-subscription")),
                     },
                 )),

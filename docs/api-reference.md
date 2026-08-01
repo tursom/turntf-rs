@@ -625,7 +625,7 @@ pub struct Credentials {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginInfo {
     pub user: User,
-    pub protocol_version: String,
+    pub protocol_version: String, // 服务端确认的固定版本 client-v1alpha5
     pub session_ref: SessionRef,
 }
 ```
@@ -987,7 +987,7 @@ pub struct DisconnectedError;  // "turntf websocket disconnected"
 
 #[derive(Clone, Debug, PartialEq, Eq, ThisError)]
 pub struct ServerError {
-    pub code: String,          // "unauthorized", "forbidden", "not_found" 等
+    pub code: String,          // "unauthorized", "unsupported_protocol_version" 等
     pub server_message: String,
     pub request_id: u64,
 }
@@ -1015,6 +1015,10 @@ pub struct StoreError {
     pub message: String,
 }
 ```
+
+登录成功响应的版本为空或不是 `client-v1alpha5` 时返回 `ProtocolError`；服务端显式
+拒绝版本时返回 `ServerError(code="unsupported_protocol_version")`。两者均发生在登录
+状态发布之前并停止自动重连。
 
 ### 类型别名
 

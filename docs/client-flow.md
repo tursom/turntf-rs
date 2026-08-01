@@ -69,10 +69,12 @@ connect_and_serve()
   │     ├── user: (node_id, user_id)
   │     ├── password: wire_value （bcrypt 编码后的密码）
   │     ├── seen_messages: 来自 cursor_store 的游标列表
-  │     └── transient_only: 来自配置
+  │     ├── transient_only: 来自配置
+  │     └── protocol_version: 固定的 client-v1alpha5
   ├── 读取首帧 ServerEnvelope
-  │     ├── LoginResponse → 提取 LoginInfo（user, session_ref）
-  │     └── Error(code="unauthorized") → 设置 stop_reconnect=true
+  │     ├── LoginResponse → 先校验版本，再提取 LoginInfo（user, session_ref）
+  │     └── Error(code="unauthorized" / "unsupported_protocol_version")
+  │                            → 设置 stop_reconnect=true
   ├── 初始化 writer（WsWriter，用于发送帧）
   ├── 设置 connected=true，通知等待者
   ├── 发出 ClientEvent::Login(LoginInfo)
@@ -217,7 +219,8 @@ run()
               │     ├── stop_reconnect=true → 否
               │     ├── reconnect=false → 否
               │     ├── Error::Closed → 否
-              │     ├── Server(unauthorized) → 否（凭据问题）
+              │     ├── Server(unauthorized / unsupported_protocol_version) → 否
+              │     ├── 登录响应版本不匹配 → 否
               │     └── 其他 → 是
               ├── 不重试 → fail_all_pending + set_terminal_error → 退出
               ├── 重试 → emit ClientEvent::Error(error) → sleep(delay)
@@ -238,13 +241,15 @@ run()
 - `credentials.password`（bcrypt 编码后的密码值）
 - `cursor_store.load_seen_messages()` 返回的全部游标（通过 `seen_messages` 字段）
 - `config.transient_only`
+- 固定协议版本 `client-v1alpha5`（无配置项）
 
 ### 终止重连的条件
 
 以下情况会终止重连并进入终态：
 - 显式调用 `close()`
 - `Config.reconnect = false`
-- 登录阶段收到 `unauthorized` 错误（凭据问题）
+- 登录阶段收到 `unauthorized` 或 `unsupported_protocol_version`
+- 登录成功响应版本为空或不匹配（`ProtocolError`）
 - 连接返回 `Error::Closed`
 
 ## 8. 连接关闭流程（`close()`）
