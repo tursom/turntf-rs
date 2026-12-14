@@ -16,6 +16,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 webrtc-ice = "0.17.4"
 webrtc-util = { version = "0.17.4", default-features = false, features = ["conn"] }
+x509-parser = { version = "0.18", features = ["verify"] }
 
 [dev-dependencies]
 stun = "0.17.4"

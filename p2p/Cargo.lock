@@ -1415,6 +1415,7 @@ dependencies = [
  "tokio",
  "webrtc-ice",
  "webrtc-util",
+ "x509-parser",
 ]
 
 [[package]]
