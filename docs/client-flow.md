@@ -7,7 +7,7 @@
 `Client` 的生命周期可以分为以下几个阶段：
 
 ```
-创建 -> Connect -> 登录 -> 读循环 + Ping循环 -> (断开 -> 重连 -> 登录 -> ...) -> Close
+创建 -> Connect -> 登录 -> 读循环 + 写循环 + Ping循环 -> (断开 -> 重连 -> 登录 -> ...) -> Close
 ```
 
 ### 状态与状态机
@@ -17,7 +17,7 @@
 ```rust
 struct State {
     closed: bool,          // 是否已显式关闭
-    connected: bool,       // 当前是否有活跃 WebSocket 连接
+    active: Option<(Transport, LoginInfo)>, // 同时发布当前连接与登录信息
     stop_reconnect: bool,  // 是否停止自动重连
     terminal_error: Option<Error>,  // 终态错误（终态错误后不再重试）
 }
@@ -33,13 +33,13 @@ struct State {
 
 ```
 connect()
-  ├── 检查 closed / connected 状态，快速返回
+  ├── 检查 closed / active 状态，快速返回
   ├── ensure_started()
   │     ├── 检查 run_task 是否已在运行
-  │     ├── 重置 state（connected=false, stop_reconnect=false）
+  │     ├── 清除上次的终态错误和 stop_reconnect
   │     └── 启动后台 run() 任务
   └── 状态等待循环
-        ├── 检查 connected 状态 → 返回 Ok
+        ├── 已有 active → 返回 Ok
         ├── 检查 terminal_error → 返回 Err
         ├── 检查 closed → 返回 Err
         └── 等待 state_notify 通知后继续循环
@@ -64,7 +64,7 @@ connect_and_serve()
   │     ├── https://host      → wss://host/ws/client
   │     ├── realtime_stream   → /ws/realtime 替换 /ws/client
   │     └── base 带路径前缀时保留前缀
-  ├── connect_async() 建立 WebSocket 连接
+  ├── connect_async_with_config() 建立 WebSocket 连接，接收上限为 1 MiB
   ├── 发送 LoginRequest（protobuf binary frame）
   │     ├── user: (node_id, user_id)
   │     ├── password: wire_value （bcrypt 编码后的密码）
@@ -75,19 +75,14 @@ connect_and_serve()
   │     ├── LoginResponse → 先校验版本，再提取 LoginInfo（user, session_ref）
   │     └── Error(code="unauthorized" / "unsupported_protocol_version")
   │                            → 设置 stop_reconnect=true
-  ├── 初始化 writer（WsWriter，用于发送帧）
-  ├── 设置 connected=true，通知等待者
+  ├── 为本次登录创建独立的有界写队列
+  ├── 发布 active，通知等待者
   ├── 发出 ClientEvent::Login(LoginInfo)
-  ├── 启动后台 ping 循环任务
-  ├── 进入 read_loop（读取服务端帧并处理）
-  ├── read_loop 退出后：
-  │     ├── 取消 ping 任务
-  │     ├── 设置 connected=false
-  │     ├── 清理 writer（按 session_id 匹配）
-  │     ├── 如果不是 closed 状态：
-  │     │     ├── fail_all_pending（所有 pending RPC 返回 DisconnectedError）
-  │     │     └── 发出 ClientEvent::Disconnect
-  │     └── 返回 read_loop 的退出错误（或 Ok）
+  ├── 同时运行 read_loop、write_loop 和 ping_loop，监听手动心跳失效通知
+  └── 任一循环失败或心跳超时：
+        ├── 释放该连接及其写队列，清空 active
+        ├── 未主动关闭时，用 DisconnectedError 完成 RPC 和跟踪发送
+        └── 发出 ClientEvent::Disconnect，按配置决定是否重连
 ```
 
 ### 首帧协议约束
@@ -121,7 +116,9 @@ read_loop()
 | 变体 | 处理逻辑 |
 | --- | --- |
 | `MessagePushed` | 持久化消息 → `persist_message` → 可选 ACK → `ClientEvent::Message` |
-| `PacketPushed` | 瞬时包推送 → `ClientEvent::Packet`（不持久化、不 ACK） |
+| `PacketPushed` | 识别 TTS 帧及已注册的 Relay 包，其余发出 `ClientEvent::Packet` |
+| `StreamFrame` | 解析专用流帧并发出 `ClientEvent::Stream` |
+| `StreamFrameResult` | 向跟踪发送表匹配 ID，发出 `ClientEvent::StreamSendResult` |
 | `SendMessageResponse` | RPC 响应 → 解析 message 或 transient_accepted → 持久化 → resolve pending |
 | `Pong` | Ping 响应 → resolve pending (RpcValue::Unit) |
 | `CreateUserResponse` | RPC 响应 → resolve pending (RpcValue::User) |
@@ -142,7 +139,7 @@ read_loop()
 | `ResolveUserSessionsResponse` | resolve pending (ResolvedUserSessions) |
 | `OperationsStatusResponse` | resolve pending (OperationsStatus) |
 | `MetricsResponse` | resolve pending (String) |
-| `Error` | 如果 request_id != 0 → resolve pending (Err)；否则 → 返回 Err（触发重连） |
+| `Error` | 非零 ID 先匹配 RPC、再匹配跟踪发送；零 ID 在登录后发出 `ClientEvent::Error` |
 | `LoginResponse` | 在已认证阶段收到 → 返回 ProtocolError |
 
 ### `persist_message` 的 ACK 顺序
@@ -153,15 +150,15 @@ read_loop()
 persist_message(message)
   ├── cursor_store.save_message(message) — 保存完整消息
   ├── cursor_store.save_cursor(cursor) — 保存游标
-  └── 如果 ack_messages=true 且 writer 可用：
+  └── 仅 MessagePushed 且 ack_messages=true、连接可用：
         └── 发送 AckMessage { cursor }
 ```
 
-顺序不可交换：ACK 必须发生在本地持久化之后。
+顺序不可交换：ACK 必须发生在本地持久化之后。ACK 与重连游标都使用 `(recipient, node_id, seq)`。
 
 ## 5. Ping 循环（`ping_loop()`）
 
-`ping_loop()` 是一个独立的后台任务，按 `ping_interval` 周期性发送 Ping RPC：
+`ping_loop()` 在当前连接内按 `ping_interval` 周期性发送 Ping RPC：
 
 ```
 ping_loop()
@@ -169,13 +166,12 @@ ping_loop()
         ├── sleep(ping_interval) — 默认 30 秒
         ├── rpc(Ping) → 期望 RpcValue::Unit
         │     ├── Ok(Unit) → 继续循环
-        │     ├── Ok(其他) → 发出 ClientEvent::Error(protocol)
-        │     ├── NotConnected/Closed/Disconnected → 退出循环（连接已失效）
-        │     └── 其他错误 → 发出 ClientEvent::Error(error)
+        │     ├── 关联的服务端错误 → 发出 ClientEvent::Error，保留连接
+        │     └── 超时或传输异常 → 退出当前连接
         └── 继续
 ```
 
-Ping 使用与普通 RPC 相同的 `pending` 通道和 `request_timeout` 超时机制。
+手动和自动 Ping 超时均只使原连接失效。普通 RPC 的响应超时不触发重连。
 
 ## 6. Pending RPC 机制
 
@@ -186,11 +182,7 @@ rpc(build_envelope)
   ├── request_id = atomic_fetch_add(1) + 1
   ├── 创建 oneshot channel (sender, receiver)
   ├── pending.insert(request_id, sender)
-  ├── send_envelope(envelope)
-  │     ├── 如果 closed → 移除 pending，返回 ClosedError
-  │     ├── 如果没有活跃 writer → 移除 pending，返回 NotConnectedError
-  │     └── 写入 WebSocket Binary 帧
-  ├── timeout(request_timeout, receiver)
+  ├── timeout(request_timeout, 排队 + 写入 + 等待响应)
   │     ├── Ok(Ok(result)) → 移除 pending，返回 Ok(result)
   │     ├── Ok(Err(error)) → 移除 pending，返回 Err(error)
   │     └── Err(timeout) → 移除 pending，返回 ConnectionError("timed out")
@@ -198,6 +190,8 @@ rpc(build_envelope)
 ```
 
 关键约束：
+
+- 每次登录使用新的写队列，旧请求不会重放到新会话。取消等待时释放 pending 并跳过尚未开始的写入；已开始的物理写入有独立超时，失败即关闭当前连接。
 - `request_id` 从 1 开始递增，使用 `AtomicU64`
 - 发送失败时立即移除 pending（避免已失败的请求残留）
 - 连接断开时 `fail_all_pending` 批量失败所有 pending RPC
@@ -256,13 +250,12 @@ run()
 
 ```
 close()
-  ├── 设置 state.closed = true, state.connected = false
+  ├── 设置 state.closed = true, state.active = None
   ├── 设置 terminal_error = ClosedError
   ├── notify_waiters() — 通知所有 connect() 等待者
   ├── emit ClientEvent::Disconnect(ClosedError)
-  ├── fail_all_pending(ClosedError)
-  ├── take_writer() — 移除 writer
   ├── 取消并等待 run_task 结束
+  ├── fail_all_pending(ClosedError)，移除 Relay 通道
   ├── 移除 events sender（events.write().await.take()）
   └── 返回 Ok
 ```
@@ -296,6 +289,8 @@ subscribe()
 - `Login(LoginInfo)` — 连接/重连登录成功
 - `Message(Message)` — 收到持久化消息推送（已本地持久化）
 - `Packet(Packet)` — 收到瞬时包推送（未持久化）
+- `Stream { packet, frame }`：收到流帧
+- `StreamSendResult(result)`：跟踪发送的异步结果
 - `Error(Error)` — 内部错误（通常是重连前的通知）
 - `Disconnect(Error)` — 连接关闭/断开
 
@@ -310,6 +305,8 @@ while let Some(event) = events.next().await {
         ClientEvent::Login(info) => { /* 登录成功 */ }
         ClientEvent::Message(msg) => { /* 收到消息 */ }
         ClientEvent::Packet(pkt) => { /* 收到瞬时包 */ }
+        ClientEvent::Stream { packet, frame } => { /* 按对端选择 mux，再交给 handle_frame */ }
+        ClientEvent::StreamSendResult(result) => { /* 匹配请求 ID 和路径 epoch */ }
         ClientEvent::Error(err) => { /* 连接错误 */ }
         ClientEvent::Disconnect(err) => { break; /* 连接断开 */ }
     }

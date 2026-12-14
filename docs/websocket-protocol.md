@@ -6,6 +6,7 @@
 
 - **协议**：WebSocket（RFC 6455）
 - **帧类型**：Binary Frame
+- **接收限制**：单条 WebSocket 消息最多 1 MiB（包含 Protobuf 信封）；单个 Stream 负载最多 128 KiB。
 - **编码**：Protobuf（Protocol Buffers 3）
 - **客户端协议版本**：`client-v1alpha5`
 - **端口**：与服务端 HTTP 端口相同（通过 HTTP 升级到 WebSocket）
@@ -45,6 +46,7 @@ message ClientEnvelope {
     DeleteUserMetadataRequest delete_user_metadata = 21;  // RPC
     ScanUserMetadataRequest scan_user_metadata = 22;      // RPC
     ListUsersRequest list_users = 23;                     // RPC
+    StreamFrameRequest stream_frame = 26;
   }
 }
 ```
@@ -79,6 +81,8 @@ message ServerEnvelope {
     DeleteUserMetadataResponse delete_user_metadata_response = 23;
     ScanUserMetadataResponse scan_user_metadata_response = 24;
     ListUsersResponse list_users_response = 25;
+    StreamFramePushed stream_frame = 26;
+    StreamFrameResult stream_frame_result = 27;
   }
 }
 ```
@@ -301,7 +305,11 @@ message Pong {
 }
 ```
 
-应用层心跳，用于检测连接活性。Rust SDK 默认 30 秒发送一次 Ping。
+应用层心跳，用于检测连接活性。Rust SDK 默认 30 秒发送一次 Ping。超时会断开原连接并按配置重连；带请求 ID 的服务端错误不会导致重连。
+
+### Stream 帧
+
+`StreamFrameRequest` 携带目标用户、可选目标会话、16 字节流 ID、类型、epoch、offset、window 和负载。`request_id=0` 不要求成功回执，非零时由 `StreamFrameResult` 或同 ID 的 `Error` 完成。`StreamFramePushed` 的 `source_session` 映射到 `ClientEvent::Stream` 中的 `packet.target_session`，供反向发帧使用。兼容路径仍能从 `PacketPushed` 解码 `TTS\x01` 二进制帧。两者都不会发送 `AckMessage`。详见 [Stream](stream.md)。
 
 ## 5. 枚举定义
 
@@ -364,6 +372,7 @@ message Pong {
 | --- | --- |
 | `int64 node_id` | `i64` |
 | `int64 seq` | `i64` |
+| `UserRef recipient` | `UserRef`，全零值上报时省略，表示登录用户本人 |
 
 ## 7. URL 路径推导规则
 

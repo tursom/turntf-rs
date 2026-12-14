@@ -131,6 +131,12 @@ async fn main() -> Result<(), turntf::Error> {
             ClientEvent::Packet(packet) => {
                 println!("received packet {}", packet.packet_id);
             }
+            ClientEvent::Stream { packet, frame } => {
+                println!("来自 {:?} 的流帧 {:?}", packet.sender, frame.kind);
+            }
+            ClientEvent::StreamSendResult(result) => {
+                println!("转发请求 {}: {:?}", result.request_id, result.result);
+            }
             ClientEvent::Error(error) => {
                 eprintln!("client error: {error}");
             }
@@ -160,6 +166,14 @@ let client = Client::new(Config::new_with_login_name(
 - **自动重连** —— 指数退避策略，网络恢复后自动重建 WebSocket 并重新登录。
 - **消息去重** —— 重连时将本地 `CursorStore` 中的已确认游标发送给服务端，避免重复投递。
 - **事件驱动** —— 通过 `subscribe()` 返回的 `ClientSubscription` 流接收事件，支持多消费者 broadcast 通道。
+
+### 点对点通信
+
+- [Stream](docs/stream.md)：`StreamMux` / `StreamConn` 提供双向字节流、窗口背压、累计 ACK 和切换路径后的续传。`Client::send_stream_frame` 使用专用信封；需要服务端转发结果时使用 `send_stream_frame_tracked`。
+- [Relay](docs/relay.md)：基于会话定向瞬时包的消息传输，支持可靠投递、`flush`、排空关闭及孤包回调。
+- [turntf-p2p](p2p/README.md)：独立可选 crate，使用 ICE 与双向认证的 QUIC 数据报，主 SDK 无需引入这些依赖。
+
+升级时，`MessageCursor` 和自定义存储的唯一键要带上 `recipient`，建议直接调用 `message.cursor()`。旧 JSON 游标可以继续读取，缺失目标按登录用户本人处理。穷举匹配 `ClientEvent` 时请补上示例中的两个新分支；自行构造 `Config` / `RelayConfig` 时推荐使用构造器或 `..Default::default()`（仅 `RelayConfig`）。
 
 ### 会话定向瞬时包
 
@@ -208,7 +222,7 @@ async fn send_targeted_packet(client: &Client, target: UserRef) -> Result<(), Er
 | `SessionRef` | 会话引用（`serving_node_id`, `session_id`），用于定向发送 |
 | `Message` | 持久化消息，包含游标信息用于去重和 ACK |
 | `Packet` | 瞬时数据包，不持久化，适用于实时通信 |
-| `ClientEvent` | 事件枚举：`Login`, `Message`, `Packet`, `Error`, `Disconnect` |
+| `ClientEvent` | 事件枚举：`Login`, `Message`, `Packet`, `Stream`, `StreamSendResult`, `Error`, `Disconnect` |
 | `DeliveryMode` | 投递模式：`BestEffort`（尽力投递）、`RouteRetry`（路由重试） |
 | `CursorStore` | 游标存储 trait，默认提供 `MemoryCursorStore` 可自定义持久化实现 |
 
@@ -226,7 +240,8 @@ async fn send_targeted_packet(client: &Client, target: UserRef) -> Result<(), Er
 | 黑名单 | `block_user`, `unblock_user`, `list_blocked_users` |
 | 会话 | `resolve_user_sessions` |
 | 集群 | `list_cluster_nodes`, `list_node_logged_in_users`, `list_events`, `operations_status`, `metrics` |
-| 工具 | `ping`（心跳检测） |
+| 流帧 | `send_stream_frame`, `send_stream_frame_tracked` |
+| 工具 | `ping`（心跳检测）, `current_login`, `session_ref` |
 
 ## 能力对比
 

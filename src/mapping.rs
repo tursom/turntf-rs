@@ -11,6 +11,7 @@ use crate::types::{
     RelayAccepted, ResolvedSession, ResolvedUserSessions, SessionRef, Subscription, User,
     UserMetadata, UserMetadataScanResult, UserMetadataTypedValue, UserRef,
 };
+use crate::{StreamFrame, StreamFrameKind, StreamSendMetadata, DEFAULT_STREAM_MAX_FRAME};
 
 pub(crate) fn delivery_mode_to_proto(mode: DeliveryMode) -> i32 {
     match mode {
@@ -60,6 +61,9 @@ pub(crate) fn cursor_to_proto(value: &MessageCursor) -> proto::MessageCursor {
     proto::MessageCursor {
         node_id: value.node_id,
         seq: value.seq,
+        // 只有全零目标代表旧游标。显式但不完整的目标不能回退到登录用户。
+        recipient: (value.recipient != UserRef::default())
+            .then(|| user_ref_to_proto(&value.recipient)),
     }
 }
 
@@ -97,6 +101,57 @@ pub(crate) fn optional_session_ref_from_proto(
     value
         .map(|value| session_ref_from_proto(Some(value)))
         .transpose()
+}
+
+pub(crate) fn stream_request_to_proto(
+    request_id: u64,
+    metadata: &StreamSendMetadata,
+    frame: StreamFrame,
+) -> proto::ClientEnvelope {
+    proto::ClientEnvelope {
+        body: Some(proto::client_envelope::Body::StreamFrame(
+            proto::StreamFrameRequest {
+                request_id,
+                target: Some(user_ref_to_proto(&metadata.target)),
+                target_session: metadata.target_session.as_ref().map(session_ref_to_proto),
+                stream_id: frame.id.to_vec().into(),
+                kind: frame.kind as u32,
+                epoch: frame.epoch,
+                offset: frame.offset,
+                window: frame.window,
+                payload: frame.payload.into(),
+            },
+        )),
+    }
+}
+
+pub(crate) fn stream_push_from_proto(
+    value: proto::StreamFramePushed,
+) -> Result<(Packet, StreamFrame)> {
+    if value.payload.len() > DEFAULT_STREAM_MAX_FRAME {
+        return Err(Error::protocol("stream payload exceeds 128 KiB"));
+    }
+    let frame = StreamFrame {
+        id: value
+            .stream_id
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::protocol("invalid stream id"))?,
+        kind: StreamFrameKind::try_from(value.kind)
+            .map_err(|_| Error::protocol("invalid stream kind"))?,
+        epoch: value.epoch,
+        offset: value.offset,
+        window: value.window,
+        payload: value.payload.to_vec(),
+    };
+    // 与 Go OnStream 一致，专用帧用来源会话作为回包目标。
+    let packet = Packet {
+        sender: user_ref_from_proto(value.sender.as_ref()),
+        recipient: user_ref_from_proto(value.recipient.as_ref()),
+        target_session: optional_session_ref_from_proto(value.source_session.as_ref())?,
+        ..Packet::default()
+    };
+    Ok((packet, frame))
 }
 
 pub(crate) fn user_from_proto(value: Option<&proto::User>) -> Result<User> {

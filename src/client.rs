@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::{stream::SplitSink, stream::SplitStream, Sink, SinkExt, Stream, StreamExt};
+use futures_util::{stream::SplitStream, Sink, SinkExt, Stream, StreamExt};
 use prost::Message as ProstMessage;
-use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
-use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::tungstenite::protocol::{Message as WsMessage, WebSocketConfig};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::errors::{
@@ -24,9 +24,9 @@ use crate::mapping::{
     cluster_node_from_proto, cursor_to_proto, delivery_mode_to_proto, event_from_proto,
     logged_in_user_from_proto, login_info_from_proto, message_from_proto,
     operations_status_from_proto, packet_from_proto, relay_accepted_from_proto,
-    resolved_user_sessions_from_proto, session_ref_to_proto, subscription_from_attachment,
-    user_from_proto, user_metadata_from_proto, user_metadata_scan_result_from_proto,
-    user_ref_to_proto,
+    resolved_user_sessions_from_proto, session_ref_to_proto, stream_push_from_proto,
+    stream_request_to_proto, subscription_from_attachment, user_from_proto,
+    user_metadata_from_proto, user_metadata_scan_result_from_proto, user_ref_to_proto,
 };
 use crate::password::PasswordInput;
 use crate::proto;
@@ -45,12 +45,17 @@ use crate::validation::{
     validate_upsert_user_metadata_request, validate_user_metadata_key,
     validate_user_metadata_scan_limit, validate_user_ref,
 };
+use crate::{
+    Relay, StreamFrame, StreamSendMetadata, StreamSendResult, DEFAULT_STREAM_SEND_PENDING_LIMIT,
+};
 
 const CLIENT_PROTOCOL_VERSION: &str = "client-v1alpha5";
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-type WsWriter = SplitSink<WsStream, WsMessage>;
 type WsReader = SplitStream<WsStream>;
+
+#[cfg(test)]
+mod transport_tests;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// 客户端事件枚举，表示 WebSocket 连接上发生的各种事件。
@@ -61,6 +66,8 @@ type WsReader = SplitStream<WsStream>;
 /// - `Login` - 登录成功事件
 /// - `Message` - 收到新的持久化消息
 /// - `Packet` - 收到瞬时数据包
+/// - `Stream` - 收到点对点流帧
+/// - `StreamSendResult` - 跟踪帧的转发结果
 /// - `Error` - 连接或协议错误
 /// - `Disconnect` - 连接断开事件
 ///
@@ -73,6 +80,8 @@ type WsReader = SplitStream<WsStream>;
 ///         ClientEvent::Login(info) => println!("登录成功: {:?}", info),
 ///         ClientEvent::Message(msg) => println!("收到消息: {:?}", msg),
 ///         ClientEvent::Packet(pkt) => println!("收到数据包: {:?}", pkt),
+///         ClientEvent::Stream { frame, .. } => println!("收到流帧: {:?}", frame.kind),
+///         ClientEvent::StreamSendResult(res) => println!("转发结果: {:?}", res.result),
 ///         ClientEvent::Error(err) => eprintln!("错误: {err}"),
 ///         ClientEvent::Disconnect(err) => eprintln!("断开: {err}"),
 ///     }
@@ -85,6 +94,15 @@ pub enum ClientEvent {
     Message(Message),
     /// 收到瞬时数据包
     Packet(crate::types::Packet),
+    /// 收到专用 Stream 推送或兼容的 TTS 瞬时包，不参与消息持久化。
+    Stream {
+        /// 路由信息。专用推送的 `target_session` 为可用于回包的来源会话。
+        packet: Packet,
+        /// 已解码的流帧。
+        frame: StreamFrame,
+    },
+    /// 跟踪发送的异步结果。
+    StreamSendResult(StreamSendResult),
     /// 连接或协议错误
     Error(Error),
     /// 连接断开事件，包含断开原因
@@ -129,6 +147,7 @@ impl Stream for ClientSubscription {
 /// | `transient_only` | `false` | 是否仅接收瞬时消息 |
 /// | `realtime_stream` | `false` | 是否连接实时流端点 |
 /// | `event_channel_capacity` | 256 | 事件通道缓冲容量 |
+/// | `stream_send_pending_limit` | 1024 | 跟踪发送等待服务端结果的数量上限 |
 ///
 /// # 示例
 ///
@@ -178,6 +197,8 @@ pub struct Config {
     pub realtime_stream: bool,
     /// 事件广播通道的缓冲容量（默认：256）
     pub event_channel_capacity: usize,
+    /// 等待服务端结果的 Stream 帧上限，0 使用默认值 1024。
+    pub stream_send_pending_limit: usize,
 }
 
 impl Config {
@@ -202,6 +223,7 @@ impl Config {
             base_url: base_url.into(),
             credentials,
             login_name: None,
+            stream_send_pending_limit: DEFAULT_STREAM_SEND_PENDING_LIMIT,
             cursor_store: default_cursor_store(),
             reconnect: defaults.reconnect,
             initial_reconnect_delay: defaults.initial_reconnect_delay,
@@ -248,6 +270,7 @@ impl Config {
                 password,
             },
             login_name: Some(login_name.into()),
+            stream_send_pending_limit: DEFAULT_STREAM_SEND_PENDING_LIMIT,
             cursor_store: default_cursor_store(),
             reconnect: defaults.reconnect,
             initial_reconnect_delay: defaults.initial_reconnect_delay,
@@ -305,33 +328,54 @@ impl Config {
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
+    relay: Arc<tokio::sync::OnceCell<Relay>>,
 }
 
 struct Inner {
     cfg: Config,
     http: HttpClient,
     events: RwLock<Option<broadcast::Sender<ClientEvent>>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<RpcValue>>>>,
-    writer: Mutex<Option<ActiveWriter>>,
+    pending: StdMutex<HashMap<u64, oneshot::Sender<Result<RpcValue>>>>,
+    stream_pending: StdMutex<HashMap<u64, StreamSendMetadata>>,
     run_task: Mutex<Option<JoinHandle<()>>>,
     state: Mutex<State>,
     state_notify: Notify,
     request_id: AtomicU64,
-    connection_id: AtomicU64,
     relay_packet_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Packet>>>,
-    /// 登录后存储的会话信息，供 relay 等模块使用。
-    login_info: RwLock<Option<LoginInfo>>,
 }
 
-struct ActiveWriter {
-    session_id: u64,
-    sink: WsWriter,
+// 每次登录创建独立队列。旧发送者即使在重连后才被调度，也不可能写入新连接。
+#[derive(Clone)]
+struct Transport {
+    writes: mpsc::Sender<Outbound>,
+    invalidate: mpsc::Sender<Error>,
+}
+
+struct Outbound {
+    envelope: proto::ClientEnvelope,
+    tracked: Option<(u64, StreamSendMetadata)>,
+    written: oneshot::Sender<Result<()>>,
+}
+
+// 调用方取消 Future 时也要及时移除关联项，不能一直等到下次断线。
+struct PendingGuard<'a, T> {
+    entries: &'a StdMutex<HashMap<u64, T>>,
+    id: u64,
+    armed: bool,
+}
+
+impl<T> Drop for PendingGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.entries.lock().unwrap().remove(&self.id);
+        }
+    }
 }
 
 #[derive(Default)]
 struct State {
     closed: bool,
-    connected: bool,
+    active: Option<(Transport, LoginInfo)>,
     stop_reconnect: bool,
     terminal_error: Option<Error>,
 }
@@ -391,11 +435,15 @@ impl Client {
             validate_positive_i64(config.credentials.user_id, "credentials.user_id")?;
         }
         config.credentials.password.validate()?;
+        if config.stream_send_pending_limit == 0 {
+            config.stream_send_pending_limit = DEFAULT_STREAM_SEND_PENDING_LIMIT;
+        }
 
         let http = HttpClient::new(config.base_url.clone())?;
         let (events_tx, _) = broadcast::channel(config.event_channel_capacity.max(1));
 
         Ok(Self {
+            relay: Arc::default(),
             inner: Arc::new(Inner {
                 cfg: Config {
                     event_channel_capacity: config.event_channel_capacity.max(1),
@@ -403,15 +451,13 @@ impl Client {
                 },
                 http,
                 events: RwLock::new(Some(events_tx)),
-                pending: Mutex::new(HashMap::new()),
-                writer: Mutex::new(None),
+                pending: StdMutex::new(HashMap::new()),
+                stream_pending: StdMutex::new(HashMap::new()),
                 run_task: Mutex::new(None),
                 state: Mutex::new(State::default()),
                 state_notify: Notify::new(),
                 request_id: AtomicU64::new(0),
-                connection_id: AtomicU64::new(0),
                 relay_packet_tx: Mutex::new(None),
-                login_info: RwLock::new(None),
             }),
         })
     }
@@ -575,7 +621,7 @@ impl Client {
             if state.closed {
                 return Err(ClosedError.into());
             }
-            if state.connected {
+            if state.active.is_some() {
                 return Ok(());
             }
         }
@@ -586,7 +632,7 @@ impl Client {
             let notified = self.inner.state_notify.notified();
             {
                 let state = self.inner.state.lock().await;
-                if state.connected {
+                if state.active.is_some() {
                     return Ok(());
                 }
                 if let Some(error) = &state.terminal_error {
@@ -622,7 +668,7 @@ impl Client {
                 true
             } else {
                 state.closed = true;
-                state.connected = false;
+                state.active = None;
                 state.terminal_error = Some(Error::from(ClosedError));
                 false
             }
@@ -635,16 +681,14 @@ impl Client {
                 .await;
         }
 
-        self.inner.fail_all_pending(Error::from(ClosedError)).await;
-        *self.inner.login_info.write().await = None;
-        self.inner.take_writer().await;
-
         let handle = self.inner.run_task.lock().await.take();
         if let Some(handle) = handle {
             handle.abort();
             let _ = handle.await;
         }
 
+        self.inner.fail_all_pending(Error::from(ClosedError)).await;
+        self.inner.relay_packet_tx.lock().await.take();
         self.inner.events.write().await.take();
         Ok(())
     }
@@ -658,17 +702,7 @@ impl Client {
     /// # Errors
     /// 如果客户端未连接或服务器未正确响应，返回相应的错误。
     pub async fn ping(&self) -> Result<()> {
-        match self
-            .rpc(|request_id| proto::ClientEnvelope {
-                body: Some(proto::client_envelope::Body::Ping(proto::Ping {
-                    request_id,
-                })),
-            })
-            .await?
-        {
-            RpcValue::Unit => Ok(()),
-            _ => Err(Error::protocol("missing pong response")),
-        }
+        self.inner.ping().await
     }
 
     /// 发送持久化消息。
@@ -807,6 +841,38 @@ impl Client {
                 "missing transient_accepted in send response",
             )),
         }
+    }
+
+    /// 写入专用 Stream 帧，不请求服务端结果。传 `None` 表示不指定会话。
+    /// 流帧不经过瞬时包投递，不使用 `DeliveryMode`。
+    pub async fn send_stream_frame(
+        &self,
+        target: UserRef,
+        target_session: impl Into<Option<SessionRef>>,
+        frame: StreamFrame,
+    ) -> Result<()> {
+        let metadata = StreamSendMetadata::new(target, target_session.into(), &frame)?;
+        self.inner
+            .send_envelope(stream_request_to_proto(0, &metadata, frame))
+            .await
+    }
+
+    /// 写入后立即返回非零请求 ID。请先订阅 `ClientEvent::StreamSendResult`。
+    /// 达到 `Config::stream_send_pending_limit` 时返回 `Error::StreamSendPendingFull`。
+    pub async fn send_stream_frame_tracked(
+        &self,
+        target: UserRef,
+        target_session: impl Into<Option<SessionRef>>,
+        frame: StreamFrame,
+    ) -> Result<u64> {
+        let metadata = StreamSendMetadata::new(target, target_session.into(), &frame)?;
+        let transport = self.inner.transport().await?;
+        let id = self.inner.request_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let envelope = stream_request_to_proto(id, &metadata, frame);
+        self.inner
+            .write(&transport, envelope, Some((id, metadata)))
+            .await?;
+        Ok(id)
     }
 
     /// 发送瞬时数据包（`send_packet` 的别名）。
@@ -1577,7 +1643,9 @@ impl Client {
 
         {
             let mut state = self.inner.state.lock().await;
-            state.connected = false;
+            if state.closed {
+                return;
+            }
             state.stop_reconnect = false;
             state.terminal_error = None;
         }
@@ -1589,8 +1657,24 @@ impl Client {
         }));
     }
 
-    /// 设置 relay 包传输通道。当收到数据包时，如果通道存在，数据包会被发送到 relay 处理，
-    /// 不会继续作为 `ClientEvent::Packet` 发出。
+    /// 获取并启动当前客户端及其克隆共享的 Relay 管理器。
+    /// 使用此入口后不要再为同一个客户端另行启动 `Relay::new`。
+    pub async fn relay(&self) -> Relay {
+        self.relay
+            .get_or_init(|| async {
+                // 只共享底层连接。管理器若持有外层缓存本身，会形成强引用环。
+                let relay = Relay::new(Self {
+                    inner: self.inner.clone(),
+                    relay: Arc::default(),
+                });
+                relay.start().await;
+                relay
+            })
+            .await
+            .clone()
+    }
+
+    /// 设置 Relay 帧的专用传输通道。普通数据包仍作为 `ClientEvent::Packet` 发出。
     ///
     /// 此方法由 Relay 内部调用，通常不需要用户直接使用。
     pub async fn set_relay_packet_tx(
@@ -1600,14 +1684,26 @@ impl Client {
         *self.inner.relay_packet_tx.lock().await = tx;
     }
 
+    /// 当前连接经版本校验的登录快照。断开后立即失效。
+    pub async fn current_login(&self) -> Option<LoginInfo> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .map(|(_, info)| info.clone())
+    }
+
     /// 返回当前登录的会话引用。如果未登录，返回 `None`。
     pub async fn session_ref(&self) -> Option<SessionRef> {
         self.inner
-            .login_info
-            .read()
+            .state
+            .lock()
             .await
+            .active
             .as_ref()
-            .map(|info| info.session_ref.clone())
+            .map(|(_, info)| info.session_ref.clone())
     }
 
     async fn rpc<F>(&self, build: F) -> Result<RpcValue>
@@ -1660,7 +1756,10 @@ impl Inner {
             .map_err(|err| Error::store("load_seen_messages", err.to_string()))?;
 
         let ws_url = websocket_url(&self.cfg.base_url, self.cfg.realtime_stream)?;
-        let (mut stream, _) = connect_async(ws_url.as_str())
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(1 << 20))
+            .max_message_size(Some(1 << 20));
+        let (mut stream, _) = connect_async_with_config(ws_url.as_str(), Some(config), false)
             .await
             .map_err(|err| Error::connection("dial", err.to_string()))?;
 
@@ -1687,33 +1786,31 @@ impl Inner {
             .expect_login(&read_proto(&mut stream, self.is_closed().await).await?)
             .await?;
 
-        let session_id = self.connection_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (writer, reader) = stream.split();
-        *self.writer.lock().await = Some(ActiveWriter {
-            session_id,
-            sink: writer,
-        });
-        self.set_connected(true).await;
-        *self.login_info.write().await = Some(login_info.clone());
+        let (writes, queue) = mpsc::channel(64);
+        let (invalidate, mut invalidated) = mpsc::channel(1);
+        {
+            let mut state = self.state.lock().await;
+            if state.closed {
+                return Err(ClosedError.into());
+            }
+            state.active = Some((Transport { writes, invalidate }, login_info.clone()));
+        }
+        self.state_notify.notify_waiters();
         self.emit_event(ClientEvent::Login(login_info)).await;
 
-        let ping_task = {
-            let inner = Arc::clone(self);
-            tokio::spawn(async move {
-                inner.ping_loop().await;
-            })
+        // 任一方向失效便释放这一代 socket 和队列，避免半开连接卡在 read。
+        let result = tokio::select! {
+            result = self.read_loop(reader) => result,
+            result = self.write_loop(writer, queue) => result,
+            result = self.ping_loop() => result,
+            Some(error) = invalidated.recv() => Err(error),
         };
 
-        let read_result = self.read_loop(session_id, reader).await;
-        ping_task.abort();
-        let _ = ping_task.await;
-
-        self.set_connected(false).await;
-        *self.login_info.write().await = None;
-        self.clear_writer(session_id).await;
+        self.state.lock().await.active = None;
         if !self.is_closed().await {
             self.fail_all_pending(Error::from(DisconnectedError)).await;
-            let disconnect_error = match &read_result {
+            let disconnect_error = match &result {
                 Ok(()) => Error::from(DisconnectedError),
                 Err(error) => error.clone(),
             };
@@ -1721,26 +1818,22 @@ impl Inner {
                 .await;
         }
 
-        read_result
+        result
     }
 
-    async fn read_loop(&self, session_id: u64, mut reader: WsReader) -> Result<()> {
+    async fn read_loop(&self, mut reader: WsReader) -> Result<()> {
         loop {
             let env = match read_proto(&mut reader, self.is_closed().await).await {
                 Ok(env) => env,
                 Err(error) => return Err(error),
             };
-            if let Err(error) = self.handle_server_envelope(session_id, env).await {
+            if let Err(error) = self.handle_server_envelope(env).await {
                 self.emit_event(ClientEvent::Error(error)).await;
             }
         }
     }
 
-    async fn handle_server_envelope(
-        &self,
-        _session_id: u64,
-        env: proto::ServerEnvelope,
-    ) -> Result<()> {
+    async fn handle_server_envelope(&self, env: proto::ServerEnvelope) -> Result<()> {
         match env.body {
             Some(proto::server_envelope::Body::MessagePushed(message)) => {
                 let message = message_from_proto(message.message.as_ref())?;
@@ -1761,18 +1854,30 @@ impl Inner {
                 }
                 self.emit_event(ClientEvent::Message(message)).await;
             }
+            Some(proto::server_envelope::Body::StreamFrame(push)) => {
+                let (packet, frame) = stream_push_from_proto(push)?;
+                self.emit_event(ClientEvent::Stream { packet, frame }).await;
+            }
+            Some(proto::server_envelope::Body::StreamFrameResult(result)) => {
+                self.complete_stream_send(result.request_id, Ok(())).await;
+            }
             Some(proto::server_envelope::Body::PacketPushed(packet)) => {
                 let pkt = packet_from_proto(packet.packet.as_ref())?;
-                let consumed = {
-                    let tx = self.relay_packet_tx.lock().await;
-                    match tx.as_ref() {
-                        Some(tx) => tx.send(pkt.clone()).is_ok(),
-                        None => false,
-                    }
-                };
-                if !consumed {
-                    self.emit_event(ClientEvent::Packet(pkt)).await;
+                if crate::is_stream_frame(&pkt.body) {
+                    let frame = crate::unmarshal_stream_frame(&pkt.body)?;
+                    self.emit_event(ClientEvent::Stream { packet: pkt, frame })
+                        .await;
+                    return Ok(());
                 }
+                if let Some(tx) = self.relay_packet_tx.lock().await.as_ref() {
+                    if proto::RelayEnvelope::decode(&pkt.body[..]).is_ok_and(|env| {
+                        !env.relay_id.is_empty() && env.kind() != proto::RelayKind::Unspecified
+                    }) && tx.send(pkt.clone()).is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                self.emit_event(ClientEvent::Packet(pkt)).await;
             }
             Some(proto::server_envelope::Body::SendMessageResponse(response)) => {
                 let result = match response.body {
@@ -1960,7 +2065,9 @@ impl Inner {
                     _ => 0,
                 };
                 if request_id != 0 {
-                    self.resolve_pending(request_id, Err(error)).await;
+                    if !self.resolve_pending(request_id, Err(error.clone())).await {
+                        self.complete_stream_send(request_id, Err(error)).await;
+                    }
                 } else {
                     return Err(error);
                 }
@@ -2017,64 +2124,165 @@ impl Inner {
         Ok(())
     }
 
-    async fn send_envelope(&self, env: proto::ClientEnvelope) -> Result<()> {
-        if self.is_closed().await {
+    async fn transport(&self) -> Result<Transport> {
+        let state = self.state.lock().await;
+        if state.closed {
             return Err(ClosedError.into());
         }
+        state
+            .active
+            .as_ref()
+            .map(|(transport, _)| transport.clone())
+            .ok_or_else(|| NotConnectedError.into())
+    }
 
-        let payload = env.encode_to_vec();
-        let mut writer = self.writer.lock().await;
-        let active = writer
-            .as_mut()
-            .ok_or_else(|| Error::from(NotConnectedError))?;
-        active
-            .sink
-            .send(WsMessage::Binary(payload.into()))
+    async fn send_envelope(&self, env: proto::ClientEnvelope) -> Result<()> {
+        let transport = self.transport().await?;
+        self.write(&transport, env, None).await
+    }
+
+    async fn write(
+        &self,
+        transport: &Transport,
+        envelope: proto::ClientEnvelope,
+        tracked: Option<(u64, StreamSendMetadata)>,
+    ) -> Result<()> {
+        let (written, completion) = oneshot::channel();
+        if transport
+            .writes
+            .send(Outbound {
+                envelope,
+                tracked,
+                written,
+            })
             .await
-            .map_err(|err| Error::connection("write", err.to_string()))
+            .is_ok()
+        {
+            if let Ok(result) = completion.await {
+                return result;
+            }
+        }
+        if self.is_closed().await {
+            Err(ClosedError.into())
+        } else {
+            Err(DisconnectedError.into())
+        }
+    }
+
+    async fn write_loop<S>(&self, mut writer: S, mut queue: mpsc::Receiver<Outbound>) -> Result<()>
+    where
+        S: Sink<WsMessage> + Unpin,
+        S::Error: std::fmt::Display,
+    {
+        while let Some(Outbound {
+            envelope,
+            tracked,
+            written,
+        }) = queue.recv().await
+        {
+            // 排队时可取消；一旦开始写，只有连接本身的期限能中止物理写入。
+            if written.is_closed() {
+                continue;
+            }
+            let mut registration = None;
+            if let Some((id, metadata)) = tracked {
+                let mut pending = self.stream_pending.lock().unwrap();
+                if pending.len() >= self.cfg.stream_send_pending_limit {
+                    let _ = written.send(Err(Error::StreamSendPendingFull));
+                    continue;
+                }
+                pending.insert(id, metadata);
+                registration = Some(PendingGuard {
+                    entries: &self.stream_pending,
+                    id,
+                    armed: true,
+                });
+            }
+            let result = timeout(self.cfg.request_timeout, write_proto(&mut writer, envelope))
+                .await
+                .unwrap_or_else(|_| Err(Error::connection("write", "timed out")));
+            if let Err(error) = result {
+                let _ = written.send(Err(error.clone()));
+                return Err(error);
+            }
+            if written.send(Ok(())).is_ok() {
+                if let Some(guard) = &mut registration {
+                    guard.armed = false;
+                }
+            }
+        }
+        Err(DisconnectedError.into())
     }
 
     async fn rpc<F>(&self, build: F) -> Result<RpcValue>
     where
         F: FnOnce(u64) -> proto::ClientEnvelope,
     {
-        let request_id = self.request_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (sender, receiver) = oneshot::channel();
-
-        {
-            let mut pending = self.pending.lock().await;
-            pending.insert(request_id, sender);
-        }
-
-        if let Err(error) = self.send_envelope(build(request_id)).await {
-            self.pending.lock().await.remove(&request_id);
-            return Err(error);
-        }
-
-        let response = tokio::time::timeout(self.cfg.request_timeout, receiver).await;
-        self.pending.lock().await.remove(&request_id);
-
-        match response {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(DisconnectedError.into()),
-            Err(_) => Err(Error::connection(
-                format!("request {request_id}"),
-                format!("timed out after {}ms", self.cfg.request_timeout.as_millis()),
-            )),
-        }
+        let transport = self.transport().await?;
+        self.rpc_on(&transport, build).await
     }
 
-    async fn resolve_pending(&self, request_id: u64, result: Result<RpcValue>) {
-        let sender = self.pending.lock().await.remove(&request_id);
+    async fn rpc_on<F>(&self, transport: &Transport, build: F) -> Result<RpcValue>
+    where
+        F: FnOnce(u64) -> proto::ClientEnvelope,
+    {
+        let request_id = self.request_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().unwrap().insert(request_id, sender);
+        let _guard = PendingGuard {
+            entries: &self.pending,
+            id: request_id,
+            armed: true,
+        };
+        timeout(self.cfg.request_timeout, async {
+            self.write(transport, build(request_id), None).await?;
+            receiver
+                .await
+                .unwrap_or_else(|_| Err(DisconnectedError.into()))
+        })
+        .await
+        .map_err(|_| {
+            Error::connection(
+                format!("request {request_id}"),
+                format!("timed out after {}ms", self.cfg.request_timeout.as_millis()),
+            )
+        })?
+    }
+
+    async fn resolve_pending(&self, request_id: u64, result: Result<RpcValue>) -> bool {
+        let sender = self.pending.lock().unwrap().remove(&request_id);
         if let Some(sender) = sender {
             let _ = sender.send(result);
+            return true;
+        }
+        false
+    }
+
+    async fn complete_stream_send(&self, request_id: u64, result: Result<()>) {
+        let metadata = self.stream_pending.lock().unwrap().remove(&request_id);
+        if let Some(metadata) = metadata {
+            self.emit_event(ClientEvent::StreamSendResult(StreamSendResult {
+                request_id,
+                metadata,
+                result,
+            }))
+            .await;
         }
     }
 
     async fn fail_all_pending(&self, error: Error) {
-        let mut pending = self.pending.lock().await;
-        for (_, sender) in pending.drain() {
+        for (_, sender) in self.pending.lock().unwrap().drain() {
             let _ = sender.send(Err(error.clone()));
+        }
+        let events = self.events.read().await;
+        for (request_id, metadata) in self.stream_pending.lock().unwrap().drain() {
+            if let Some(tx) = events.as_ref() {
+                let _ = tx.send(ClientEvent::StreamSendResult(StreamSendResult {
+                    request_id,
+                    metadata,
+                    result: Err(error.clone()),
+                }));
+            }
         }
     }
 
@@ -2097,64 +2305,46 @@ impl Inner {
             )
     }
 
-    async fn set_connected(&self, connected: bool) {
-        let mut state = self.state.lock().await;
-        state.connected = connected;
-        if connected {
-            state.terminal_error = None;
-        }
-        self.state_notify.notify_waiters();
-    }
-
     async fn set_terminal_error(&self, error: Error) {
         let mut state = self.state.lock().await;
-        state.connected = false;
+        state.active = None;
         state.terminal_error = Some(error);
         self.state_notify.notify_waiters();
-    }
-
-    async fn clear_writer(&self, session_id: u64) {
-        let mut writer = self.writer.lock().await;
-        if writer
-            .as_ref()
-            .is_some_and(|active| active.session_id == session_id)
-        {
-            writer.take();
-        }
-    }
-
-    async fn take_writer(&self) {
-        self.writer.lock().await.take();
     }
 
     async fn is_closed(&self) -> bool {
         self.state.lock().await.closed
     }
 
-    async fn ping_loop(self: Arc<Self>) {
+    async fn ping(&self) -> Result<()> {
+        let transport = self.transport().await?;
+        let response = self
+            .rpc_on(&transport, |request_id| proto::ClientEnvelope {
+                body: Some(proto::client_envelope::Body::Ping(proto::Ping {
+                    request_id,
+                })),
+            })
+            .await;
+        match response {
+            Ok(RpcValue::Unit) => Ok(()),
+            Ok(_) => Err(Error::protocol("missing pong response")),
+            Err(error) => {
+                // 关联的服务端错误本身就证明读链路正常。超时只使原连接失效。
+                if matches!(error, Error::Connection(_)) {
+                    let _ = transport.invalidate.try_send(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn ping_loop(&self) -> Result<()> {
         loop {
             sleep(self.cfg.ping_interval).await;
-            match self
-                .rpc(|request_id| proto::ClientEnvelope {
-                    body: Some(proto::client_envelope::Body::Ping(proto::Ping {
-                        request_id,
-                    })),
-                })
-                .await
-            {
-                Ok(RpcValue::Unit) => {}
-                Ok(_) => {
-                    self.emit_event(ClientEvent::Error(Error::protocol("missing pong response")))
-                        .await
-                }
-                Err(Error::NotConnected(_))
-                | Err(Error::Closed(_))
-                | Err(Error::Disconnected(_)) => {
-                    return;
-                }
-                Err(error) => {
-                    self.emit_event(ClientEvent::Error(error)).await;
-                }
+            match self.ping().await {
+                Ok(()) => {}
+                Err(error @ Error::Server(_)) => self.emit_event(ClientEvent::Error(error)).await,
+                Err(error) => return Err(error),
             }
         }
     }

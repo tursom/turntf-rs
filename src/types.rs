@@ -57,13 +57,15 @@ pub struct UserRef {
 
 /// 消息游标，用于标识消息在服务器端的存储位置。
 ///
-/// 由 `node_id`（节点 ID）和 `seq`（序列号）组成。
-/// 游标用于消息确认、已读消息追踪和断线重连后的消息去重。
+/// ACK 和重连去重使用完整的 `(recipient, node_id, seq)`，不同目标可以有相同的节点和序号。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MessageCursor {
-    /// 处理此消息的节点 ID
+    /// 消息目标（用户、频道或广播地址）。旧游标缺失时默认为全零，上报时省略，服务端按登录用户自身处理。
+    #[serde(default)]
+    pub recipient: UserRef,
+    /// 生产此消息的节点 ID
     pub node_id: i64,
-    /// 消息在该节点上的序列号
+    /// 生产节点为该目标分配的消息序号
     pub seq: i64,
 }
 
@@ -225,9 +227,9 @@ impl UserMetadataTypedValue {
                     b"false".to_vec()
                 }
             }
-            UserMetadataTypedValue::String(value) => {
-                serde_json::Value::String(value.clone()).to_string().into_bytes()
-            }
+            UserMetadataTypedValue::String(value) => serde_json::Value::String(value.clone())
+                .to_string()
+                .into_bytes(),
             UserMetadataTypedValue::Number(value) => value.to_string().into_bytes(),
             UserMetadataTypedValue::Json(value) => value.to_string().into_bytes(),
         }
@@ -303,9 +305,7 @@ impl<'de> Deserialize<'de> for UserMetadataTypedValue {
                 Some(_) => Err(de::Error::custom(
                     "typed_value.number_value must be a JSON number",
                 )),
-                None => Err(de::Error::custom(
-                    "typed_value.number_value is required",
-                )),
+                None => Err(de::Error::custom("typed_value.number_value is required")),
             },
             "json" => object
                 .get("json_value")
@@ -358,7 +358,7 @@ pub struct UserMetadataScanResult {
 
 /// 消息，表示用户之间传递的持久化消息。
 ///
-/// 消息会被持久化存储，确保可靠投递。每条消息由 `node_id` 和 `seq` 唯一标识。
+/// 每条持久化消息由 `(recipient, node_id, seq)` 唯一标识。
 ///
 /// 通过 `cursor()` 方法可以获取消息的游标，用于消息确认和去重。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,9 +380,10 @@ pub struct Message {
 impl Message {
     /// 获取此消息的游标。
     ///
-    /// 游标由 `node_id` 和 `seq` 组成，用于唯一标识消息在服务器端的位置。
+    /// 保留原始消息目标，即使它与当前登录用户不同。
     pub fn cursor(&self) -> MessageCursor {
         MessageCursor {
+            recipient: self.recipient.clone(),
             node_id: self.node_id,
             seq: self.seq,
         }
@@ -884,7 +885,7 @@ pub enum RelayState {
     Opening = 1,
     /// 连接已建立，可收发数据
     Open = 2,
-    /// 已发送 CLOSE，等待确认
+    /// 停止接收新发送请求，排空 DATA 和 ACK 并发送 CLOSE
     Closing = 3,
 }
 
@@ -901,6 +902,35 @@ pub enum RelayKind {
     Error = 7,
 }
 
+impl RelayKind {
+    /// 与 Go SDK 一致的稳定诊断名称。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "UNSPECIFIED",
+            Self::Open => "OPEN",
+            Self::OpenAck => "OPEN_ACK",
+            Self::Data => "DATA",
+            Self::Ack => "ACK",
+            Self::Close => "CLOSE",
+            Self::Ping => "PING",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+impl std::fmt::Display for RelayKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 没有活跃连接接收的非 OPEN 帧。诊断事件不含载荷、用户或会话信息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayOrphan {
+    pub relay_id: String,
+    pub kind: RelayKind,
+}
+
 /// RelayConnection 的配置。
 ///
 /// 使用 `RelayConfig::builder()` 创建配置实例。
@@ -913,7 +943,7 @@ pub struct RelayConfig {
     pub window_size: u64,
     /// OPEN 等待 OPEN_ACK 超时毫秒数，默认 10000。
     pub open_timeout_ms: u64,
-    /// CLOSE 等待确认超时毫秒数，默认 5000。
+    /// 包括排空发送队列、双向 ACK 和 CLOSE 受理的总时限，默认 5000 毫秒。
     pub close_timeout_ms: u64,
     /// DATA 等待 ACK 超时毫秒数，默认 3000。
     /// BestEffort 模式下忽略此配置。
@@ -927,7 +957,7 @@ pub struct RelayConfig {
     pub send_timeout_ms: u64,
     /// Receive 操作超时毫秒数（无数据等待上限），0 表示不超时（默认）。
     pub receive_timeout_ms: u64,
-    /// 发送缓冲区字节数，默认 65536。
+    /// 发送队列按每 1024 字节一帧折算，至少一帧，默认 65536（64 帧）。
     pub send_buffer_size: usize,
     /// Packet 投递模式，默认 `RouteRetry`。
     pub delivery_mode: DeliveryMode,
@@ -956,6 +986,18 @@ impl RelayConfig {
     pub fn builder() -> RelayConfigBuilder {
         RelayConfigBuilder::default()
     }
+
+    pub(crate) fn normalized(mut self) -> Self {
+        self.window_size = self.window_size.clamp(1, 256);
+        self.ack_timeout_ms = self.ack_timeout_ms.max(1);
+        if self.close_timeout_ms == 0 {
+            self.close_timeout_ms = Self::default().close_timeout_ms;
+        }
+        if self.delivery_mode == DeliveryMode::Unspecified {
+            self.delivery_mode = DeliveryMode::BestEffort;
+        }
+        self
+    }
 }
 
 /// RelayConfig 的 Builder。
@@ -980,6 +1022,18 @@ impl RelayConfigBuilder {
     /// 设置 OPEN 超时毫秒数。
     pub fn open_timeout_ms(mut self, v: u64) -> Self {
         self.config.open_timeout_ms = v;
+        self
+    }
+
+    /// 设置优雅关闭总时限，0 恢复默认值。
+    pub fn close_timeout_ms(mut self, v: u64) -> Self {
+        self.config.close_timeout_ms = v;
+        self
+    }
+
+    /// 设置发送队列预算，每 1024 字节折算一个槽位。
+    pub fn send_buffer_size(mut self, v: usize) -> Self {
+        self.config.send_buffer_size = v;
         self
     }
 
@@ -1021,7 +1075,7 @@ impl RelayConfigBuilder {
 
     /// 构建最终的 RelayConfig。
     pub fn build(self) -> RelayConfig {
-        self.config
+        self.config.normalized()
     }
 }
 
@@ -1039,7 +1093,7 @@ pub struct RelayEnvelope {
 }
 
 /// Relay 层的错误。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayError {
     pub code: String,
     pub message: String,
@@ -1074,3 +1128,5 @@ pub const RELAY_ERROR_DUPLICATE_OPEN: &str = "duplicate_open";
 pub const RELAY_ERROR_NOT_CONNECTED: &str = "not_connected";
 pub const RELAY_ERROR_SEND_TIMEOUT: &str = "send_timeout";
 pub const RELAY_ERROR_RECEIVE_TIMEOUT: &str = "receive_timeout";
+pub const RELAY_ERROR_RECEIVE_OVERFLOW: &str = "receive_overflow";
+pub const RELAY_ERROR_CLOSE_TIMEOUT: &str = "close_timeout";

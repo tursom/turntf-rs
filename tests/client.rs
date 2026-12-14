@@ -35,6 +35,8 @@ struct MessageCursorProto {
     node_id: i64,
     #[prost(int64, tag = "2")]
     seq: i64,
+    #[prost(message, optional, tag = "3")]
+    recipient: Option<UserRefProto>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -721,6 +723,7 @@ async fn client_login_message_ack_send_packet_create_user_and_ping() {
             panic!("expected ack message");
         };
         let cursor = ack.cursor.unwrap();
+        assert_eq!(cursor.recipient, Some(user_ref(4096, 1025)));
         assert_eq!(cursor.node_id, 4096);
         assert_eq!(cursor.seq, 7);
 
@@ -1830,6 +1833,149 @@ async fn client_login_response_version_mismatch_is_terminal_before_login() {
 }
 
 #[tokio::test]
+async fn memory_cursor_store_isolates_recipients_and_tracks_only_saved_cursors() {
+    let store = MemoryCursorStore::new();
+    let direct = Message {
+        recipient: turntf::UserRef {
+            node_id: 4096,
+            user_id: 1025,
+        },
+        node_id: 8192,
+        seq: 7,
+        body: b"direct".to_vec(),
+        ..Message::default()
+    };
+    let channel = Message {
+        recipient: turntf::UserRef {
+            node_id: 4096,
+            user_id: 1026,
+        },
+        body: b"channel".to_vec(),
+        ..direct.clone()
+    };
+    let inbox = direct.cursor();
+    let topic = channel.cursor();
+    assert_eq!(topic.recipient, channel.recipient);
+
+    store.save_message(direct.clone()).await.unwrap();
+    assert!(store.has_cursor(&inbox).await);
+    assert!(!store.has_cursor(&topic).await);
+    assert!(store.load_seen_messages().await.unwrap().is_empty());
+
+    store.save_cursor(topic.clone()).await.unwrap();
+    assert_eq!(store.message(&topic).await.unwrap().cursor(), topic);
+    store.save_cursor(inbox.clone()).await.unwrap();
+    store.save_message(channel.clone()).await.unwrap();
+    store.save_cursor(topic.clone()).await.unwrap();
+    assert_eq!(store.message(&inbox).await, Some(direct));
+    assert_eq!(store.message(&topic).await, Some(channel));
+    assert_eq!(
+        store.load_seen_messages().await.unwrap(),
+        vec![topic, inbox]
+    );
+}
+
+#[tokio::test]
+async fn client_omits_legacy_cursor_recipient_and_acks_channel_with_same_sequence() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let store = Arc::new(MemoryCursorStore::new());
+    let legacy: MessageCursor = serde_json::from_str(r#"{"node_id":4096,"seq":7}"#).unwrap();
+    assert_eq!(legacy.recipient, turntf::UserRef::default());
+    store.save_cursor(legacy).await.unwrap();
+    // 显式但不完整的目标必须保留，不能让服务端误判为登录用户自己的消息。
+    store
+        .save_cursor(MessageCursor {
+            recipient: turntf::UserRef {
+                node_id: 8192,
+                user_id: 0,
+            },
+            node_id: 4096,
+            seq: 8,
+        })
+        .await
+        .unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener, Arc::new(StdMutex::new(Vec::new()))).await;
+        let login = read_client_envelope(&mut ws).await;
+        let client_envelope_proto::Body::Login(login) = login.body.unwrap() else {
+            panic!("expected login");
+        };
+        assert!(!login.transient_only);
+        assert_eq!(login.seen_messages.len(), 2);
+        assert_eq!(login.seen_messages[0].recipient, None);
+        assert_eq!(login.seen_messages[0].node_id, 4096);
+        assert_eq!(login.seen_messages[0].seq, 7);
+        assert_eq!(login.seen_messages[1].recipient, Some(user_ref(8192, 0)));
+        send_server_envelope(
+            &mut ws,
+            ServerEnvelopeProto {
+                body: Some(server_envelope_proto::Body::LoginResponse(
+                    LoginResponseProto {
+                        user: Some(UserProto {
+                            node_id: 4096,
+                            user_id: 1025,
+                            ..Default::default()
+                        }),
+                        protocol_version: login.protocol_version,
+                        session_ref: Some(session_ref("channel-cursor")),
+                    },
+                )),
+            },
+        )
+        .await;
+        let mut channel = message_proto(7);
+        channel.recipient = Some(user_ref(8192, 1026));
+        send_server_envelope(
+            &mut ws,
+            ServerEnvelopeProto {
+                body: Some(server_envelope_proto::Body::MessagePushed(
+                    MessagePushedProto {
+                        message: Some(channel),
+                    },
+                )),
+            },
+        )
+        .await;
+        let ack = read_client_envelope(&mut ws).await;
+        let client_envelope_proto::Body::AckMessage(ack) = ack.body.unwrap() else {
+            panic!("expected channel ack");
+        };
+        assert_eq!(
+            ack.cursor.unwrap(),
+            MessageCursorProto {
+                recipient: Some(user_ref(8192, 1026)),
+                node_id: 4096,
+                seq: 7,
+            }
+        );
+    });
+
+    let mut config = Config::new(
+        format!("http://{address}"),
+        turntf::Credentials {
+            node_id: 4096,
+            user_id: 1025,
+            password: plain_password("alice-password").unwrap(),
+        },
+    );
+    config.reconnect = false;
+    config.cursor_store = store.clone();
+    let client = Client::new(config).unwrap();
+    client.connect().await.unwrap();
+    timeout(Duration::from_secs(2), server)
+        .await
+        .expect("timed out waiting for channel ack")
+        .unwrap();
+    let seen = store.load_seen_messages().await.unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[2].recipient.node_id, 8192);
+    assert_eq!(seen[2].recipient.user_id, 1026);
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn client_reconnects_with_seen_messages_and_realtime_path() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1890,15 +2036,7 @@ async fn client_reconnects_with_seen_messages_and_realtime_path() {
             panic!("expected second login");
         };
         assert_eq!(login.protocol_version, "client-v1alpha5");
-        seen_tx
-            .send(
-                login
-                    .seen_messages
-                    .into_iter()
-                    .map(|cursor| (cursor.node_id, cursor.seq))
-                    .collect::<Vec<_>>(),
-            )
-            .ok();
+        seen_tx.send(login.seen_messages).ok();
         send_server_envelope(
             &mut second,
             ServerEnvelopeProto {
@@ -1948,7 +2086,14 @@ async fn client_reconnects_with_seen_messages_and_realtime_path() {
         .await
         .expect("timed out waiting for reconnect")
         .unwrap();
-    assert_eq!(seen, vec![(4096, 7)]);
+    assert_eq!(
+        seen,
+        vec![MessageCursorProto {
+            recipient: Some(user_ref(4096, 1025)),
+            node_id: 4096,
+            seq: 7,
+        }]
+    );
 
     client.close().await.unwrap();
     server.await.unwrap();

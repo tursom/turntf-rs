@@ -197,9 +197,10 @@ SDK 会基于 `base_url` 自动推导 WebSocket 地址：
 
 测试 `client_reconnects_with_seen_messages_and_realtime_path` 已验证：
 
-- 第一次连接收到并持久化消息后
-- 第二次登录时 `seen_messages` 会包含该消息的 `(node_id, seq)`
+- 模拟服务端推送消息后，第二次登录的 `seen_messages` 会包含该消息的 `(recipient, node_id, seq)`
 - `realtime_stream=true` 时路径会稳定落到 `/ws/realtime`
+
+该测试验证的是客户端如何上报游标。真实服务端在 `/ws/realtime` 或 `transient_only=true` 时既不补发历史消息，也不推送新的持久化消息。需要接收持久化消息时，请使用 `/ws/client` 并保持 `transient_only=false`。
 
 ### 什么时候不会自动重连
 
@@ -276,7 +277,13 @@ Rust SDK 在两个地方会用到它：
 
 ## 7. `save_message -> save_cursor -> ack` 顺序
 
-这是 Rust SDK 文档里最需要明确写死的一条共享语义。
+### 游标如何区分收件箱、频道和广播
+
+`Message::cursor()` 返回 `(recipient, node_id, seq)`。`recipient` 是消息原始目标的 `UserRef`，可以是用户、频道或广播地址；`node_id` 是生产节点，不一定等于 `recipient.node_id`；`seq` 是该节点为这个目标分配的序号。个人收件箱和频道可以同时收到生产节点 `4096` 的第 `7` 条消息，二者必须分别保存和确认。
+
+自定义 `CursorStore` 应用完整三元组作为键，不能只按 `(node_id, seq)` 去重，也不能只上报最大序号。`MemoryCursorStore` 中，`save_message` 只写消息；`save_cursor` 才将游标加入 `load_seen_messages()`，按首次保存顺序去重。单独保存游标会创建带完整目标的占位消息，后续保存正文可替换占位。内存数据不会跨进程重启保留。
+
+升级时，手写的 `MessageCursor` 结构体字面量需要补上 `recipient`，优先直接使用 `message.cursor()`。旧 JSON 游标缺少该字段时会读成 `UserRef::default()`。只有两个 ID 都为零时，SDK 才在 protobuf 中省略 `recipient`，服务端按当前登录用户自己的收件箱处理。旧游标不能代表频道或广播；显式传入的目标若有非正 ID，服务端会忽略该游标，不会回退到登录用户。
 
 ### 入站 `MessagePushed`
 
@@ -285,7 +292,7 @@ Rust SDK 在两个地方会用到它：
 1. 把 protobuf 映射成 `Message`
 2. 调用 `cursor_store.save_message(message.clone())`
 3. 调用 `cursor_store.save_cursor(message.cursor())`
-4. 如果 `ack_messages=true`，发送 `AckMessage`
+4. 如果 `ack_messages=true`，用同一个三元组发送 `AckMessage`
 5. 发出 `ClientEvent::Message`
 
 也就是说：
@@ -311,7 +318,7 @@ cursor
 4. pending RPC resolve
 5. `send_message(...).await` 返回 `Message`
 
-这意味着发送侧和接收侧共享同一套本地游标语义。
+出站游标同样保留服务端返回的消息目标，不替换为发送者，也不额外发送 `AckMessage`。
 
 ### 存储失败时的行为
 
@@ -331,7 +338,7 @@ cursor
 
 瞬时包和持久化消息是两条不同语义：
 
-- `PacketPushed` 没有 `(node_id, seq)` 游标
+- `PacketPushed` 没有 `(recipient, node_id, seq)` 游标
 - 不写 `CursorStore`
 - 不发送 `AckMessage`
 - 重连后不会补发

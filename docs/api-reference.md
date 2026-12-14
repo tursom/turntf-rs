@@ -10,6 +10,9 @@
 use turntf::{
     // Client
     Client, ClientEvent, ClientSubscription, Config,
+    StreamFrame, StreamFrameKind, StreamId, StreamSendMetadata, StreamSendResult,
+    StreamMux, StreamMuxConfig, StreamConn, StreamSenderState, StreamReceiverState,
+    Relay, RelayConnection, RelayConfig, RelayOrphan,
     // HttpClient
     HttpClient,
     // 错误类型
@@ -43,6 +46,11 @@ pub fn new(config: Config) -> Result<Self>
 
 // 启动后台连接任务，等待进入 connected 状态
 pub async fn connect(&self) -> Result<()>
+
+// 只返回已认证的当前登录快照，断开后返回 None
+pub async fn current_login(&self) -> Option<LoginInfo>
+pub async fn session_ref(&self) -> Option<SessionRef>
+pub async fn relay(&self) -> Relay
 
 // 关闭连接，清理所有 pending RPC，终止后台任务
 pub async fn close(&self) -> Result<()>
@@ -298,6 +306,7 @@ pub struct Config {
     pub transient_only: bool,                          // 仅瞬时消息模式（默认 false）
     pub realtime_stream: bool,                         // 使用 /ws/realtime（默认 false）
     pub event_channel_capacity: usize,                 // 事件通道容量（默认 256）
+    pub stream_send_pending_limit: usize,              // 未完成的跟踪发送上限（默认 1024）
 }
 
 impl Config {
@@ -320,12 +329,29 @@ pub enum ClientEvent {
     Login(LoginInfo),     // 登录成功
     Message(Message),     // 收到持久化消息推送
     Packet(Packet),       // 收到瞬时包推送
+    Stream { packet: Packet, frame: StreamFrame }, // 专用帧或旧 TTS 瞬时包
+    StreamSendResult(StreamSendResult), // 跟踪帧的服务端处理结果或断开错误
     Error(Error),         // 内部错误
     Disconnect(Error),    // 连接断开
 }
 ```
 
 ---
+
+## 点对点传输
+
+```rust
+pub async fn send_stream_frame(&self, target: UserRef,
+    target_session: impl Into<Option<SessionRef>>, frame: StreamFrame) -> Result<()>
+pub async fn send_stream_frame_tracked(&self, target: UserRef,
+    target_session: impl Into<Option<SessionRef>>, frame: StreamFrame) -> Result<u64>
+```
+
+`target_session` 可传 `SessionRef` 或 `None`。两者都只等待本地写入，专用帧不使用 `DeliveryMode`。先 `subscribe()` 再发送，按 `StreamSendResult.request_id` 关联异步结果，结果可能先于调用方处理返回值到达。`metadata` 保留目标用户、会话、流 ID、帧类型和发送时的 `epoch`；`result: Result<()>` 只表示服务端转发结果，不是对端 ACK。
+
+未回执的跟踪帧在断线或主动关闭时分别收到 `Disconnected` / `Closed`。旧服务端不回执时，达到上限会返回 `Error::StreamSendPendingFull`，未跟踪发送不受此限制。订阅使用有界广播，慢消费者仍可能 `Lagged`；按并发量配置事件容量并及时消费，丢失帧时按业务需要恢复或重建流。
+
+详见 [Stream 字节流](stream.md) 和 [Relay 消息传输](relay.md)。
 
 ## `HttpClient` — HTTP JSON 客户端
 
@@ -545,6 +571,7 @@ pub struct SessionRef {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MessageCursor {
+    pub recipient: UserRef,
     pub node_id: i64,
     pub seq: i64,
 }
@@ -571,7 +598,7 @@ pub struct Message {
 
 impl Message {
     pub fn cursor(&self) -> MessageCursor {
-        MessageCursor { node_id: self.node_id, seq: self.seq }
+        MessageCursor { recipient: self.recipient.clone(), node_id: self.node_id, seq: self.seq }
     }
 }
 

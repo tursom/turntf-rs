@@ -16,12 +16,12 @@
 //! # 快速开始
 //!
 //! ```ignore
-//! use turntf::{Client, Config};
-//! use turntf::password::plain_password;
+//! use turntf::{Client, Config, Credentials, plain_password};
+//! use futures_util::StreamExt;
 //!
 //! let config = Config::new(
 //!     "http://localhost:8080",
-//!     turntf::types::Credentials {
+//!     Credentials {
 //!         node_id: 1,
 //!         user_id: 42,
 //!         password: plain_password("my_password")?,
@@ -29,10 +29,9 @@
 //! );
 //!
 //! let client = Client::new(config)?;
-//! client.connect().await?;
-//!
 //! // 订阅消息事件
 //! let mut subscription = client.subscribe().await;
+//! client.connect().await?;
 //! while let Some(event) = subscription.next().await {
 //!     // 处理事件...
 //! }
@@ -40,14 +39,13 @@
 //!
 //! # 模块结构
 //!
-//! - [`client`] - WebSocket 客户端，提供实时通信能力
-//! - [`errors`] - 错误类型定义
-//! - [`http`] - HTTP REST API 客户端
-//! - [`types`] - 数据类型定义
-//! - [`store`] - 游标存储抽象
-//! - [`password`] - 密码处理工具
-//! - [`validation`] - 参数验证函数
-//! - [`mapping`] - 数据模型转换（内部）
+//! - [`Client`] 和 [`ClientEvent`]：WebSocket 实时通信和事件订阅
+//! - [`HttpClient`]：HTTP REST API 客户端
+//! - [`StreamMux`] 和 [`StreamConn`]：可恢复双向字节流
+//! - [`Relay`] 和 [`RelayConnection`]：基于定向瞬时包的点对点连接
+//! - [`CursorStore`]：游标存储抽象
+//! - [`PasswordInput`]：密码输入与编码
+//! - [`Error`]：SDK 错误类型
 
 mod client;
 mod errors;
@@ -56,6 +54,8 @@ mod mapping;
 mod password;
 mod relay;
 mod store;
+mod stream;
+mod stream_transport;
 mod types;
 mod validation;
 
@@ -74,16 +74,24 @@ pub use errors::{
 };
 pub use http::HttpClient;
 pub use password::{hash_password, hashed_password, plain_password, PasswordInput, PasswordSource};
-pub use relay::{Relay, RelayConnection};
+pub use relay::{Relay, RelayConnection, RelayRecvStream};
 pub use store::{BoxError, CursorStore, MemoryCursorStore};
+pub use stream::*;
+pub use stream_transport::{
+    StreamSendMetadata, StreamSendResult, DEFAULT_STREAM_SEND_PENDING_LIMIT,
+};
 pub use types::{
     Attachment, AttachmentType, BlacklistEntry, ClusterNode, CreateUserRequest, Credentials,
     DeleteUserResult, DeliveryMode, Event, EventLogTrimStatus, ListUsersRequest, LoggedInUser,
     LoginInfo, Message, MessageCursor, MessageTrimStatus, OnlineNodePresence, OperationsStatus,
     Packet, PeerOriginStatus, PeerStatus, ProjectionStatus, RelayAccepted, RelayConfig,
-    RelayConfigBuilder, RelayEnvelope, RelayError, RelayKind, RelayState, Reliability,
+    RelayConfigBuilder, RelayEnvelope, RelayError, RelayKind, RelayOrphan, RelayState, Reliability,
     ResolvedSession, ResolvedUserSessions, ScanUserMetadataRequest, SessionRef, Subscription,
     UpdateUserRequest, UpsertUserMetadataRequest, User, UserMetadata, UserMetadataScanResult,
-    UserMetadataTypedValue, UserRef, USER_METADATA_SYSTEM_PREFIX,
+    UserMetadataTypedValue, UserRef, RELAY_ERROR_ACK_TIMEOUT, RELAY_ERROR_CLIENT_CLOSED,
+    RELAY_ERROR_CLOSE_TIMEOUT, RELAY_ERROR_DUPLICATE_OPEN, RELAY_ERROR_IDLE_TIMEOUT,
+    RELAY_ERROR_MAX_RETRANSMIT, RELAY_ERROR_NOT_CONNECTED, RELAY_ERROR_OPEN_TIMEOUT,
+    RELAY_ERROR_PROTOCOL, RELAY_ERROR_RECEIVE_OVERFLOW, RELAY_ERROR_RECEIVE_TIMEOUT,
+    RELAY_ERROR_REMOTE_CLOSE, RELAY_ERROR_SEND_TIMEOUT, USER_METADATA_SYSTEM_PREFIX,
     USER_METADATA_VISIBLE_TO_OTHERS_KEY,
 };

@@ -959,12 +959,20 @@ async fn http_client_supports_typed_metadata_visibility_channel_owner_and_visibl
         };
 
         match (request.method.as_str(), request.path.as_str()) {
-            ("POST", "/auth/login") => HttpTestResponse::json(json!({ "token": "alice-token" }), 200),
+            ("POST", "/auth/login") => {
+                HttpTestResponse::json(json!({ "token": "alice-token" }), 200)
+            }
             ("PUT", "/nodes/4096/users/1025/metadata/system.visible_to_others") => {
                 let typed_value = body.get("typed_value").and_then(Value::as_object).unwrap();
                 assert!(body.get("value").is_none());
-                assert_eq!(typed_value.get("kind").and_then(Value::as_str), Some("bool"));
-                assert_eq!(typed_value.get("bool_value").and_then(Value::as_bool), Some(false));
+                assert_eq!(
+                    typed_value.get("kind").and_then(Value::as_str),
+                    Some("bool")
+                );
+                assert_eq!(
+                    typed_value.get("bool_value").and_then(Value::as_bool),
+                    Some(false)
+                );
                 assert!(body.get("expires_at").is_none());
                 HttpTestResponse::json(
                     json!({
@@ -1000,8 +1008,14 @@ async fn http_client_supports_typed_metadata_visibility_channel_owner_and_visibl
             ("PUT", "/nodes/4096/users/2025/metadata/channel.config") => {
                 let typed_value = body.get("typed_value").and_then(Value::as_object).unwrap();
                 assert!(body.get("value").is_none());
-                assert_eq!(typed_value.get("kind").and_then(Value::as_str), Some("json"));
-                assert_eq!(typed_value.get("json_value"), Some(&json!({ "theme": "blue" })));
+                assert_eq!(
+                    typed_value.get("kind").and_then(Value::as_str),
+                    Some("json")
+                );
+                assert_eq!(
+                    typed_value.get("json_value"),
+                    Some(&json!({ "theme": "blue" }))
+                );
                 HttpTestResponse::json(
                     json!({
                         "owner": { "node_id": 4096, "user_id": 2025 },

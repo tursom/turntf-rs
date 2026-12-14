@@ -240,6 +240,9 @@ pub enum Error {
     /// WebSocket 连接已断开错误
     #[error(transparent)]
     Disconnected(#[from] DisconnectedError),
+    /// 已达到等待服务端结果的 Stream 帧数量上限。
+    #[error("tracked stream send pending limit reached")]
+    StreamSendPendingFull,
     /// 服务器返回错误
     #[error(transparent)]
     Server(#[from] ServerError),
